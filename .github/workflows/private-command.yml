@@ -1,0 +1,236 @@
+name: Private Command - Unzip, Test, Build APK
+
+# HOW TO USE
+#   1. Create a GitHub repository.
+#   2. Upload exactly two things to it:
+#        - Private-Command.zip            (repository root)
+#        - this file, saved as .github/workflows/private-command.yml
+#   3. Open the Actions tab -> "Private Command - Unzip, Test, Build APK" -> Run workflow
+#      (it also runs automatically on every push).
+#   4. When it finishes, download the artifact "PrivateCommand-apk" from the run page.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-command-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.4.1"
+  GODOT_CHANNEL: "stable"
+  BUILD_TOOLS: "34.0.0"
+  PLATFORM: "android-34"
+
+jobs:
+  build:
+    name: Unzip, test and export APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: game
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Unzip the game project
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          ZIP="$(find . -maxdepth 2 -iname 'Private-Command*.zip' -not -path './game/*' | head -n 1)"
+          if [ -z "$ZIP" ]; then
+            echo "::error title=Zip not found::Upload Private-Command.zip to the repository root (next to .github/)."
+            exit 1
+          fi
+          echo "Using $ZIP"
+          rm -rf game _unzip
+          mkdir -p _unzip
+          unzip -q "$ZIP" -d _unzip
+          # the project may be at the top level of the zip or inside one folder
+          if [ -f _unzip/project.godot ]; then
+            mv _unzip game
+          else
+            PROJ="$(dirname "$(find _unzip -maxdepth 3 -name project.godot | head -n 1)")"
+            [ -n "$PROJ" ] && [ -f "$PROJ/project.godot" ] || { echo "::error title=Bad zip::project.godot not found in the zip"; exit 1; }
+            mv "$PROJ" game
+          fi
+          test -f game/project.godot
+          ls game
+
+      - name: Install JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ""
+
+      - name: Install SDK components (platform-tools, build-tools, platform)
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "build-tools;${BUILD_TOOLS}" "platforms;${PLATFORM}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-$ANDROID_HOME}" >> "$GITHUB_ENV"
+
+      - name: Install Godot and export templates
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-${GODOT_CHANNEL}"
+          mkdir -p "$HOME/godot" && cd "$HOME/godot"
+          curl -fsSL -o godot.zip "$BASE/Godot_v${GODOT_VERSION}-${GODOT_CHANNEL}_linux.x86_64.zip"
+          curl -fsSL -o templates.tpz "$BASE/Godot_v${GODOT_VERSION}-${GODOT_CHANNEL}_export_templates.tpz"
+          unzip -q godot.zip
+          mv "Godot_v${GODOT_VERSION}-${GODOT_CHANNEL}_linux.x86_64" godot
+          chmod +x godot
+          TPL="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_CHANNEL}"
+          mkdir -p "$TPL"
+          unzip -q templates.tpz -d tpl
+          mv tpl/templates/* "$TPL"/
+          echo "$HOME/godot" >> "$GITHUB_PATH"
+          "$HOME/godot/godot" --headless --version
+
+      - name: Configure Godot Android export environment
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/godot"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/java_sdk_path = "%s"\nexport/android/android_sdk_path = "%s"\n' "$JAVA_HOME" "$ANDROID_SDK_ROOT" > "$HOME/.config/godot/editor_settings-4.4.tres"
+          cat "$HOME/.config/godot/editor_settings-4.4.tres"
+
+      - name: Read version and stamp build metadata
+        id: ver
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, datetime
+          d = json.load(open("build_info.json"))
+          d["commit"] = os.environ.get("GITHUB_SHA", "")[:10]
+          d["built_utc"] = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+          d["ci_run"] = os.environ.get("GITHUB_RUN_ID", "")
+          d["build"] = int(d["build"]) + int(os.environ.get("GITHUB_RUN_NUMBER", "1")) - 1
+          json.dump(d, open("build_info.json", "w"), indent=2)
+          s = open("export_presets.cfg").read()
+          s = re.sub(r"version/code=\d+", "version/code=%d" % d["build"], s)
+          s = re.sub(r'version/name="[^"]*"', 'version/name="%s"' % d["version"], s)
+          open("export_presets.cfg", "w").write(s)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("version=%s\nbuild=%d\n" % (d["version"].replace(" ", "-"), d["build"]))
+          PY
+
+      - name: Import project resources
+        run: |
+          godot --headless --path . --import || true
+          godot --headless --path . --import
+
+      - name: Compile check (all scripts and scenes)
+        run: godot --headless --path . res://tests/compile_check.tscn
+
+      - name: Run automated tests
+        run: |
+          mkdir -p reports
+          godot --headless --path . -s tests/run_tests.gd -- report="$GITHUB_WORKSPACE/game/reports/junit.xml" | tee reports/test-output.txt
+
+      - name: Run UI smoke test
+        run: godot --headless --path . res://tests/ui_smoke.tscn | tee reports/ui-smoke-output.txt
+
+      - name: Create debug keystore
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -v -keystore "$RUNNER_TEMP/debug.keystore" -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US"
+          {
+            echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$RUNNER_TEMP/debug.keystore"
+            echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey"
+            echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android"
+          } >> "$GITHUB_ENV"
+
+      - name: Export debug APK
+        run: |
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" "build/PrivateCommand-debug.apk"
+
+      - name: Check release signing credentials
+        id: signing
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_USER: ${{ secrets.ANDROID_KEYSTORE_USER }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "${KS_B64:-}" ] && [ -n "${KS_USER:-}" ] && [ -n "${KS_PASS:-}" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "::add-mask::$KS_PASS"
+            {
+              echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$RUNNER_TEMP/release.keystore"
+              echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=$KS_USER"
+              echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$KS_PASS"
+            } >> "$GITHUB_ENV"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Release signing skipped::Signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_USER, ANDROID_KEYSTORE_PASSWORD) are not set. Only the debug APK is produced."
+          fi
+
+      - name: Export signed release APK
+        if: steps.signing.outputs.configured == 'true'
+        run: godot --headless --path . --export-release "Android" "build/PrivateCommand-release.apk"
+
+      - name: Validate APKs
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_SDK_ROOT/build-tools/${BUILD_TOOLS}"
+          check() {
+            f="$1"
+            test -s "$f" || { echo "::error::$f is missing or empty"; exit 1; }
+            size=$(stat -c %s "$f")
+            [ "$size" -gt 5000000 ] || { echo "::error::$f is suspiciously small ($size bytes)"; exit 1; }
+            "$BT/aapt2" dump badging "$f" | head -5
+            "$BT/aapt2" dump badging "$f" | grep -q "package: name='game.private.command'" || { echo "::error::wrong package id in $f"; exit 1; }
+            if "$BT/aapt2" dump permissions "$f" | grep -q "android.permission.INTERNET"; then echo "::error::$f requests INTERNET (game must be offline)"; exit 1; fi
+            "$BT/apksigner" verify --verbose "$f" | head -5
+            echo "OK: $f ($size bytes)"
+          }
+          check build/PrivateCommand-debug.apk
+          echo "### Private Command ${{ steps.ver.outputs.version }} - build ${{ steps.ver.outputs.build }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Debug APK: built and verified" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.signing.outputs.configured }}" = "true" ]; then
+            check build/PrivateCommand-release.apk
+            echo "- Release APK: built, signature verified" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- Release APK: **SKIPPED** (signing secrets not configured)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrivateCommand-apk
+          path: |
+            game/build/*.apk
+            game/build_info.json
+            game/RELEASE_NOTES.md
+            game/KNOWN_LIMITATIONS.md
+          if-no-files-found: error
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrivateCommand-test-reports
+          path: game/reports/
+          if-no-files-found: warn
+
+      - name: Report failure
+        if: failure()
+        run: |
+          echo "::error title=Private Command build failed::Open the failing step above. Test output is attached as the PrivateCommand-test-reports artifact."
+          echo "### Build FAILED - see the red step" >> "$GITHUB_STEP_SUMMARY"
